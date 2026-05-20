@@ -3,10 +3,10 @@ package token
 import (
 	"context"
 	"errors"
-	"codeberg.org/smateam/filo/cache"
-	"codeberg.org/smateam/filo/context/device"
-	"codeberg.org/smateam/filo/flog"
-	"codeberg.org/smateam/filo/util/generator"
+	"codeberg.org/smarteam/filo/cache"
+	"codeberg.org/smarteam/filo/context/device"
+	"codeberg.org/smarteam/filo/flog"
+	"codeberg.org/smarteam/filo/util/generator"
 	"fmt"
 	"time"
 )

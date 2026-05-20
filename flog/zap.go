@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	"codeberg.org/smateam/filo/flog/color"
+	"codeberg.org/smarteam/filo/flog/color"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"sync"
 
-	"codeberg.org/smateam/filo/flog"
+	"codeberg.org/smarteam/filo/flog"
 )
 
 // Lifecycle defines the contract for components that have a start/stop lifecycle.
