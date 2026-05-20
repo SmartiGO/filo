@@ -3,7 +3,7 @@ package validate
 import (
 	ut "github.com/go-playground/universal-translator"
 	"github.com/go-playground/validator/v10"
-	"github.com/smarteam999/smart-media/filo/flog"
+	"codeberg.org/smateam/filo/flog"
 )
 
 // ValidatorManager 验证器管理器

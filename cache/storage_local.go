@@ -3,7 +3,7 @@ package cache
 import (
 	"context"
 	"errors"
-	"github.com/smarteam999/smart-media/filo/flog"
+	"codeberg.org/smateam/filo/flog"
 	"sync"
 	"time"
 )

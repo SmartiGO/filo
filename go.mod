@@ -1,4 +1,4 @@
-module github.com/smarteam999/smart-media/filo
+module codeberg.org/smateam/filo
 
 go 1.24.13
 
