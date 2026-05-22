@@ -1,4 +1,4 @@
-module codeberg.org/smarteam/filo
+module codeberg.org/smartor/filo
 
 go 1.24.13
 

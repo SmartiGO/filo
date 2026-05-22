@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"codeberg.org/smarteam/filo/flog"
+	"codeberg.org/smartor/filo/flog"
 )
 
 // Token 是token生成器
