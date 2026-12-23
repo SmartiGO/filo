@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"codeberg.org/smartor/filo/flog/color"
@@ -35,8 +37,17 @@ func init() {
 	}
 }
 
-var logger *Logger
-var packageLogger *Logger
+// loggerHolder 承载一次构建产出的全局 logger 与包级 wrapper。
+// 两个指针放在同一 holder 里发布，读方要么看到旧的一整套，要么看到新的一整套。
+type loggerHolder struct {
+	logger        *Logger
+	packageLogger *Logger
+}
+
+var (
+	current atomic.Pointer[loggerHolder]
+	initMu  sync.Mutex
+)
 
 // Logger 日志
 type Logger struct {
@@ -158,26 +169,33 @@ func BuildLogger(level string, logFormat string) {
 	//zapLogger := zap.New(core, zap.AddCaller())
 
 	// 保存到自定义 Logger
-	logger = &Logger{
+	l := &Logger{
 		zapLogger: zapLogger,
 		isJson:    useJson,
 		encoder:   encoder.Clone(),
 		zapLevel:  zapLevel,
 	}
 
-	// 创建包级别的 wrapperLogger，额外跳过一层调用栈
-	packageLogger = logger.WithSkip(1)
+	// packageLogger = WithSkip(1)（包级函数额外跳过一层调用栈）；与 logger 一起原子发布，
+	// 否则读方可能拿到 WithSkip 尚未写完 zapLogger 字段的半构造实例。
+	current.Store(&loggerHolder{logger: l, packageLogger: l.WithSkip(1)})
 
 	// 打印当前日志配置
-	logger.Info("Logger initialized: level=%s, format=%s\n", zapLevel.String(), format)
+	l.Info("Logger initialized: level=%s, format=%s\n", zapLevel.String(), format)
 }
 
 // Log 返回日志对象
 func Log() *Logger {
-	if logger == nil {
-		BuildLogger("debug", "") // 默认初始化为 debug 级别
+	if h := current.Load(); h != nil {
+		return h.logger
 	}
-	return logger
+	initMu.Lock()
+	defer initMu.Unlock()
+	if h := current.Load(); h != nil {
+		return h.logger
+	}
+	BuildLogger("debug", "") // 默认初始化为 debug 级别
+	return current.Load().logger
 }
 
 func (ll *Logger) IsDebug() bool {
@@ -214,18 +232,16 @@ func IsError() bool {
 
 // getWrapperLogger 获取用于包级别函数的 Logger
 func getWrapperLogger() *Logger {
-	if packageLogger == nil {
-		Log() // 触发初始化
+	if h := current.Load(); h != nil && h.packageLogger != nil {
+		return h.packageLogger
 	}
-	return packageLogger
+	Log() // 触发初始化
+	return current.Load().packageLogger
 }
 
 // ZapLog 返回Zap日志对象
 func ZapLog() *zap.Logger {
-	if logger == nil {
-		BuildLogger("debug", "") // 默认初始化为 debug 级别
-	}
-	return logger.zapLogger
+	return Log().zapLogger
 }
 
 // 简化的包级别日志函数，直接调用全局 logger 实例
