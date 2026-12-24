@@ -3,7 +3,7 @@ package cache
 import (
 	"context"
 	"errors"
-	"codeberg.org/smartor/filo/flog"
+	"github.com/SmartiGO/filo/flog"
 	"sync"
 	"time"
 )
@@ -14,11 +14,11 @@ type cacheItem[T any] struct {
 }
 
 type LocalStorage[T any] struct {
-	store       sync.Map // 使用 sync.Map 实现本地存储
-	maxSize     int
-	defaultTTL  time.Duration
+	store         sync.Map // 使用 sync.Map 实现本地存储
+	maxSize       int
+	defaultTTL    time.Duration
 	cleanupTicker *time.Ticker
-	stopCleanup chan struct{}
+	stopCleanup   chan struct{}
 }
 
 // NewLocalStorage 创建本地存储实例
@@ -30,19 +30,19 @@ func NewLocalStorage[T any](config *LocalConfig) *LocalStorage[T] {
 			CleanupInterval: time.Minute * 10,
 		}
 	}
-	
+
 	ls := &LocalStorage[T]{
 		maxSize:     config.MaxSize,
 		defaultTTL:  config.DefaultTTL,
 		stopCleanup: make(chan struct{}),
 	}
-	
+
 	// 启动清理协程
 	if config.CleanupInterval > 0 {
 		ls.cleanupTicker = time.NewTicker(config.CleanupInterval)
 		go ls.cleanup()
 	}
-	
+
 	return ls
 }
 
@@ -51,12 +51,12 @@ func (s *LocalStorage[T]) Set(ctx context.Context, key string, value *T, ttl tim
 	if ttl <= 0 {
 		ttl = s.defaultTTL
 	}
-	
+
 	item := &cacheItem[T]{
 		value:     value,
 		expiredAt: time.Now().Add(ttl),
 	}
-	
+
 	s.store.Store(key, item)
 	return nil
 }
@@ -67,13 +67,13 @@ func (s *LocalStorage[T]) Get(ctx context.Context, key string) (*T, error) {
 	if !ok {
 		return nil, errors.New("key not found")
 	}
-	
+
 	item := value.(*cacheItem[T])
 	if time.Now().After(item.expiredAt) {
 		s.store.Delete(key)
 		return nil, errors.New("key expired")
 	}
-	
+
 	return item.value, nil
 }
 
@@ -89,13 +89,13 @@ func (s *LocalStorage[T]) Exists(ctx context.Context, key string) (bool, error) 
 	if !ok {
 		return false, nil
 	}
-	
+
 	item := value.(*cacheItem[T])
 	if time.Now().After(item.expiredAt) {
 		s.store.Delete(key)
 		return false, nil
 	}
-	
+
 	return true, nil
 }
 

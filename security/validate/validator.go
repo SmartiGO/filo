@@ -1,9 +1,9 @@
 package validate
 
 import (
+	"github.com/SmartiGO/filo/flog"
 	ut "github.com/go-playground/universal-translator"
 	"github.com/go-playground/validator/v10"
-	"codeberg.org/smartor/filo/flog"
 )
 
 // ValidatorManager 验证器管理器

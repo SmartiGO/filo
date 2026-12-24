@@ -3,11 +3,11 @@ package token
 import (
 	"context"
 	"errors"
-	"codeberg.org/smartor/filo/cache"
-	"codeberg.org/smartor/filo/context/device"
-	"codeberg.org/smartor/filo/flog"
-	"codeberg.org/smartor/filo/util/generator"
 	"fmt"
+	"github.com/SmartiGO/filo/cache"
+	"github.com/SmartiGO/filo/context/device"
+	"github.com/SmartiGO/filo/flog"
+	"github.com/SmartiGO/filo/util/generator"
 	"time"
 )
 

@@ -6,7 +6,7 @@ import (
 	"sort"
 	"sync"
 
-	"codeberg.org/smartor/filo/flog"
+	"github.com/SmartiGO/filo/flog"
 )
 
 // Lifecycle defines the contract for components that have a start/stop lifecycle.
@@ -219,10 +219,10 @@ func (lm *LifecycleManager) StopAll(ctx context.Context) error {
 
 // FunctionalLifecycle adapts functions to the Lifecycle interface.
 type FunctionalLifecycle struct {
-	name    string
-	onStart func(ctx context.Context) error
-	onStop  func(ctx context.Context) error
-	priority LifecyclePriority
+	name        string
+	onStart     func(ctx context.Context) error
+	onStop      func(ctx context.Context) error
+	priority    LifecyclePriority
 	beforeStart func(ctx context.Context) error
 	afterStart  func(ctx context.Context) error
 	beforeStop  func(ctx context.Context) error

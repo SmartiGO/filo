@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"codeberg.org/smartor/filo/flog"
+	"github.com/SmartiGO/filo/flog"
 )
 
 // BeanDefinition holds the bean instance and its type

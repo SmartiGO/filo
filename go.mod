@@ -1,4 +1,4 @@
-module codeberg.org/smartor/filo
+module github.com/SmartiGO/filo
 
 go 1.24.13
 

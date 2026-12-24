@@ -2,8 +2,8 @@ package filo
 
 import (
 	"fmt"
-	"codeberg.org/smartor/filo/constants"
-	"codeberg.org/smartor/filo/flog"
+	"github.com/SmartiGO/filo/constants"
+	"github.com/SmartiGO/filo/flog"
 
 	"go.uber.org/zap"
 )
