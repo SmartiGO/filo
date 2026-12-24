@@ -8,7 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"codeberg.org/smartor/filo/flog/color"
+	"github.com/SmartiGO/filo/flog/color"
 
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
