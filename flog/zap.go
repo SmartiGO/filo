@@ -4,12 +4,13 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/SmartiGO/filo/flog/color"
-
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -64,27 +65,49 @@ func (l *Logger) WithSkip(skip int) *Logger {
 	return &newLogger
 }
 
-// BuildLogger 构建 logger，支持根据环境切换日志格式
-func BuildLogger(level string, logFormat string) {
-	var zapLevel zapcore.Level
-	switch level {
-	case "error":
-		zapLevel = zapcore.ErrorLevel
-	case "warning":
-		zapLevel = zapcore.WarnLevel
-	case "info":
-		zapLevel = zapcore.InfoLevel
-	case "debug":
-		zapLevel = zapcore.DebugLevel
-	default:
-		zapLevel = zapcore.InfoLevel
-	}
+// LoggerConfig 是 BuildLoggerWithConfig 的日志器配置。
+//
+// Spec=true 时启用团队日志规范输出：JSON 使用 timestamp/message/level/service_name/event_name/attributes，
+// 终端使用 timestamp LEVEL [caller] message key=value；Spec=false 时保持旧 BuildLogger 行为。
+type LoggerConfig struct {
+	Level       string // 日志级别：error / warn / warning / info / debug（大小写不敏感）
+	Format      string // 输出格式：console（默认）/ json
+	ServiceName string // 规范字段 service_name；Spec 模式下为空时回退 unknown
+	Environment string // 可选规范字段 environment
+	Spec        bool   // 是否启用团队日志规范输出布局
+}
 
-	// 自定义时间输出格式
+// parseLogLevel 将级别词表归一为 zapcore.Level（大小写不敏感，warn/warning 兼容）。
+func parseLogLevel(level string) zapcore.Level {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "error":
+		return zapcore.ErrorLevel
+	case "warn", "warning":
+		return zapcore.WarnLevel
+	case "debug":
+		return zapcore.DebugLevel
+	case "info":
+		return zapcore.InfoLevel
+	default:
+		return zapcore.InfoLevel
+	}
+}
+
+// BuildLogger 构建 logger，支持根据环境切换日志格式（保持旧行为，规范输出请用 BuildLoggerWithConfig）。
+func BuildLogger(level string, logFormat string) {
+	BuildLoggerWithConfig(LoggerConfig{Level: level, Format: logFormat})
+}
+
+// BuildLoggerWithConfig 按配置构建全局 logger。
+func BuildLoggerWithConfig(cfg LoggerConfig) {
+	zapLevel := parseLogLevel(cfg.Level)
+	useJSON := strings.EqualFold(strings.TrimSpace(cfg.Format), "json")
+
+	// 自定义时间输出格式（旧格式）
 	customTimeEncoder := func(t time.Time, enc zapcore.PrimitiveArrayEncoder) {
 		enc.AppendString("[" + t.Format("2006/01/02 - 15:04:05") + "]")
 	}
-	// 自定义彩色日志级别显示
+	// 自定义彩色日志级别显示（旧格式）
 	customLevelEncoder := func(level zapcore.Level, enc zapcore.PrimitiveArrayEncoder) {
 		s, ok := _levelToCapitalColorString[level]
 		if !ok {
@@ -92,40 +115,47 @@ func BuildLogger(level string, logFormat string) {
 		}
 		enc.AppendString("[" + s + "]")
 	}
-
-	// 自定义文件：行号输出项
+	// 自定义文件：行号输出项（旧格式）
 	customCallerEncoder := func(caller zapcore.EntryCaller, enc zapcore.PrimitiveArrayEncoder) {
-		//enc.AppendString("[" + l.traceId + "]")
 		enc.AppendString("[" + caller.TrimmedPath() + "]")
 	}
 
 	// 根据配置决定日志格式
 	var encoder zapcore.Encoder
 	var format string
-	var useJson bool
+	var isJSON bool
 
-	if logFormat == "json" {
-		useJson = true
-	} else {
-		useJson = false
-	}
-
-	if useJson {
-		// 使用 JSON 格式
+	switch {
+	case cfg.Spec:
+		serviceName := strings.TrimSpace(cfg.ServiceName)
+		if serviceName == "" {
+			serviceName = "unknown"
+		}
+		encoder = newSpecEncoder(specEncoderConfig{
+			isJSON:      useJSON,
+			serviceName: serviceName,
+			environment: strings.TrimSpace(cfg.Environment),
+		})
+		if useJSON {
+			format = "spec-json"
+		} else {
+			format = "spec-console"
+		}
+		isJSON = false
+	case useJSON:
 		encoderConfig := zapcore.EncoderConfig{
-			TimeKey:     "time",
-			LevelKey:    "level",
-			MessageKey:  "msg",
-			CallerKey:   "caller",
-			EncodeLevel: zapcore.LowercaseLevelEncoder, // 小写日志级别
-			//EncodeTime:   zapcore.ISO8601TimeEncoder,    // ISO8601 时间格式
+			TimeKey:      "time",
+			LevelKey:     "level",
+			MessageKey:   "msg",
+			CallerKey:    "caller",
+			EncodeLevel:  zapcore.LowercaseLevelEncoder,
 			EncodeTime:   customTimeEncoder,
-			EncodeCaller: zapcore.ShortCallerEncoder, // 调用者信息
+			EncodeCaller: zapcore.ShortCallerEncoder,
 		}
 		encoder = zapcore.NewJSONEncoder(encoderConfig)
 		format = "json"
-	} else {
-		// 开发环境使用行日志格式
+		isJSON = true
+	default:
 		encoderConfig := zapcore.EncoderConfig{
 			TimeKey:       "time",
 			LevelKey:      "level",
@@ -133,45 +163,29 @@ func BuildLogger(level string, logFormat string) {
 			CallerKey:     "caller",
 			StacktraceKey: "stacktrace",
 			LineEnding:    zapcore.DefaultLineEnding,
-			EncodeLevel:   customLevelEncoder,  // 自定义彩色日志级别
-			EncodeTime:    customTimeEncoder,   // 自定义时间格式
-			EncodeCaller:  customCallerEncoder, // 自定义调用者信息
+			EncodeLevel:   customLevelEncoder,
+			EncodeTime:    customTimeEncoder,
+			EncodeCaller:  customCallerEncoder,
 		}
 		encoder = zapcore.NewConsoleEncoder(encoderConfig)
 		format = "console"
+		isJSON = false
 	}
 
 	// 创建日志核心组件
 	core := zapcore.NewCore(
-		encoder,                        // 根据环境选择的日志编码器
-		zapcore.AddSync(os.Stdout),     // 输出到标准输出
-		zap.NewAtomicLevelAt(zapLevel), // 动态日志级别
+		encoder,
+		zapcore.AddSync(os.Stdout),
+		zap.NewAtomicLevelAt(zapLevel),
 	)
 
-	//日志文件写入 https://cloud.tencent.com/developer/article/1811437
-	//opts := []zapcore.WriteSyncer{
-	//	zapcore.AddSync(&lumberjack.Logger{
-	//		Filename:  filepath.Join(l.logDir, l.logFileName), // ⽇志⽂件路径
-	//		MaxSize:   l.logMaxSize,                           // 单位为MB,默认为512MB
-	//		MaxAge:    l.logMaxAge,                            // 文件最多保存多少天
-	//		LocalTime: l.localTime,                            // 采用本地时间
-	//		Compress:  l.logCompress,                          // 是否压缩日志
-	//	}),
-	//}
-	//if l.stdout {
-	//	opts = append(opts, zapcore.AddSync(os.Stdout))
-	//}
-	//
-	//syncWriter := zapcore.NewMultiWriteSyncer(opts...)
-
 	// 创建 zap Logger
-	zapLogger := zap.New(core, zap.AddCaller(), zap.AddCallerSkip(1)) //调整了统一跳过的栈深
-	//zapLogger := zap.New(core, zap.AddCaller())
+	zapLogger := zap.New(core, zap.AddCaller(), zap.AddCallerSkip(1))
 
 	// 保存到自定义 Logger
 	l := &Logger{
 		zapLogger: zapLogger,
-		isJson:    useJson,
+		isJson:    isJSON,
 		encoder:   encoder.Clone(),
 		zapLevel:  zapLevel,
 	}
@@ -182,6 +196,45 @@ func BuildLogger(level string, logFormat string) {
 
 	// 打印当前日志配置
 	l.Info("Logger initialized: level=%s, format=%s\n", zapLevel.String(), format)
+}
+
+// WithEvent 返回绑定 event_name 的日志器副本（规范模式下写入顶层 event_name）。
+func (ll *Logger) WithEvent(eventName string) *Logger {
+	if ll == nil {
+		return nil
+	}
+	clone := *ll
+	clone.zapLogger = ll.zapLogger.With(zap.String("event_name", strings.TrimSpace(eventName)))
+	return &clone
+}
+
+// WithAttributes 返回绑定一组扁平 attributes 的日志器副本，按 key 排序保证输出稳定。
+func (ll *Logger) WithAttributes(attrs map[string]any) *Logger {
+	if ll == nil || len(attrs) == 0 {
+		return ll
+	}
+	keys := make([]string, 0, len(attrs))
+	for k := range attrs {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	fields := make([]zap.Field, 0, len(keys))
+	for _, k := range keys {
+		fields = append(fields, zap.Any(k, attrs[k]))
+	}
+	clone := *ll
+	clone.zapLogger = ll.zapLogger.With(fields...)
+	return &clone
+}
+
+// WithEvent 绑定 event_name 的包级便捷函数。
+func WithEvent(eventName string) *Logger {
+	return getWrapperLogger().WithEvent(eventName)
+}
+
+// WithAttributes 绑定扁平 attributes 的包级便捷函数。
+func WithAttributes(attrs map[string]any) *Logger {
+	return getWrapperLogger().WithAttributes(attrs)
 }
 
 // Log 返回日志对象
