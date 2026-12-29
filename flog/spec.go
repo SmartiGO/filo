@@ -179,20 +179,28 @@ func (e *specEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (*b
 	for i := range fields {
 		fields[i].AddTo(collector)
 	}
-	buf := specBufferPool.Get()
 	if e.cfg.isJSON {
 		raw, err := json.Marshal(collector.jsonPayload(ent))
 		if err != nil {
 			return nil, err
 		}
+		buf := specBufferPool.Get()
 		buf.AppendString(string(raw))
-	} else {
-		buf.AppendString(collector.consoleLine(ent))
+		buf.AppendByte('\n')
+		return buf, nil
 	}
+	line := collector.consoleLine(ent)
+	buf := specBufferPool.Get()
+	buf.AppendString(line)
 	buf.AppendByte('\n')
 	return buf, nil
 }
 
+// splitFields 将保留字段提升到顶层，其余字段放入 attributes。
+//
+// 保留字段一旦由调用方显式提供（即使值为空字符串）就原样保留在顶层，满足规范
+// 「链路标识存在时使用实际值，不存在时完全不出现该键」；service_name / environment /
+// event_name 为空值时在渲染阶段回退到配置或默认值。
 func (e *specEncoder) splitFields() (map[string]any, map[string]any) {
 	top := make(map[string]any)
 	attrs := make(map[string]any)
@@ -201,9 +209,7 @@ func (e *specEncoder) splitFields() (map[string]any, map[string]any) {
 		case "service_name", "environment", "event_name",
 			"error_code", "error_kind", "error_message",
 			"trace_id", "request_id", "span_id":
-			if !isEmptySpecValue(v) {
-				top[k] = v
-			}
+			top[k] = v
 		default:
 			attrs[k] = v
 		}
@@ -229,23 +235,28 @@ func (e *specEncoder) resolvedEventName(top map[string]any) string {
 	return defaultEventName
 }
 
+func (e *specEncoder) resolvedEnvironment(top map[string]any) string {
+	if v, ok := top["environment"]; ok {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	if env := strings.TrimSpace(e.cfg.environment); env != "" {
+		return env
+	}
+	return "unknown"
+}
+
 func (e *specEncoder) jsonPayload(ent zapcore.Entry) map[string]any {
 	top, attrs := e.splitFields()
 	payload := map[string]any{
 		"timestamp":    ent.Time.UTC().Format("2006-01-02T15:04:05.000Z07:00"),
 		"level":        strings.ToLower(ent.Level.String()),
 		"service_name": e.resolvedServiceName(top),
+		"environment":  e.resolvedEnvironment(top),
 		"event_name":   e.resolvedEventName(top),
 		"message":      ent.Message,
 		"attributes":   attrs,
-	}
-	if env := e.cfg.environment; env != "" {
-		payload["environment"] = env
-	}
-	if v, ok := top["environment"]; ok {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-			payload["environment"] = s
-		}
 	}
 	for _, key := range []string{"error_code", "error_kind", "error_message", "trace_id", "request_id", "span_id"} {
 		if v, ok := top[key]; ok {
@@ -278,14 +289,7 @@ func (e *specEncoder) consoleLine(ent zapcore.Entry) string {
 		b.WriteString(formatSpecValue(value))
 	}
 	writeKV("service_name", e.resolvedServiceName(top))
-	if env := e.cfg.environment; env != "" {
-		writeKV("environment", env)
-	}
-	if v, ok := top["environment"]; ok {
-		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
-			writeKV("environment", s)
-		}
-	}
+	writeKV("environment", e.resolvedEnvironment(top))
 	writeKV("event_name", e.resolvedEventName(top))
 	for _, key := range []string{"error_code", "error_kind", "error_message", "trace_id", "request_id", "span_id"} {
 		if v, ok := top[key]; ok {
@@ -301,16 +305,6 @@ func (e *specEncoder) consoleLine(ent zapcore.Entry) string {
 		writeKV(k, attrs[k])
 	}
 	return b.String()
-}
-
-func isEmptySpecValue(value any) bool {
-	if value == nil {
-		return true
-	}
-	if s, ok := value.(string); ok {
-		return strings.TrimSpace(s) == ""
-	}
-	return false
 }
 
 func normalizeSpecValue(value any) any {
