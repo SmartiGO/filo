@@ -220,8 +220,8 @@ func TestSpecEnvironmentConflictAndEmptyReservedField(t *testing.T) {
 	if payload["environment"] != "attr-env" {
 		t.Errorf("environment 应使用 attributes 覆盖值，实际 %+v", payload["environment"])
 	}
-	if v, ok := payload["trace_id"]; !ok || v != "" {
-		t.Errorf("显式传入的空 trace_id 应保留在顶层，实际 ok=%v value=%#v", ok, v)
+	if v, ok := payload["trace_id"]; ok {
+		t.Errorf("显式传入的空 trace_id 应按规范省略，实际 value=%#v", v)
 	}
 	attrs, ok := payload["attributes"].(map[string]any)
 	if !ok {
@@ -260,8 +260,8 @@ func TestSpecEnvironmentConflictAndEmptyReservedField(t *testing.T) {
 	if strings.Count(line, "environment=") != 1 || !strings.Contains(line, "environment=attr-env") {
 		t.Errorf("console environment 应仅输出一次且取覆盖值: %q", line)
 	}
-	if !strings.Contains(line, `trace_id=""`) {
-		t.Errorf("console 应保留空 trace_id: %q", line)
+	if strings.Contains(line, "trace_id=") {
+		t.Errorf("console 应省略空 trace_id: %q", line)
 	}
 }
 
