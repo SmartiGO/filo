@@ -4,10 +4,12 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"go.uber.org/zap/buffer"
 	"go.uber.org/zap/zapcore"
@@ -18,9 +20,11 @@ const defaultEventName = "general"
 var specBufferPool = buffer.NewPool()
 
 type specEncoderConfig struct {
-	isJSON      bool
-	serviceName string
-	environment string
+	isJSON           bool
+	serviceName      string
+	environment      string
+	fieldTransform   FieldTransformer
+	durationAsMillis bool
 }
 
 type specEncoder struct {
@@ -53,7 +57,7 @@ func (e *specEncoder) put(key string, value any) {
 }
 
 func (e *specEncoder) AddArray(key string, marshaler zapcore.ArrayMarshaler) error {
-	arr := &specArrayEncoder{}
+	arr := &specArrayEncoder{durationAsMillis: e.cfg.durationAsMillis}
 	if err := marshaler.MarshalLogArray(arr); err != nil {
 		return err
 	}
@@ -91,6 +95,10 @@ func (e *specEncoder) AddComplex64(key string, value complex64) {
 }
 
 func (e *specEncoder) AddDuration(key string, value time.Duration) {
+	if e.cfg.durationAsMillis {
+		e.put(key, value.Milliseconds())
+		return
+	}
 	e.put(key, value.String())
 }
 
@@ -168,66 +176,106 @@ func (e *specEncoder) OpenNamespace(key string) {
 }
 
 func (e *specEncoder) EncodeEntry(ent zapcore.Entry, fields []zapcore.Field) (*buffer.Buffer, error) {
-	collector := &specEncoder{
-		cfg:    e.cfg,
-		fields: make(map[string]any, len(e.fields)+len(fields)),
-		prefix: e.prefix,
+	values := e.fields
+	_, hasStackField := values["stacktrace"]
+	needCollect := len(fields) > 0 || e.cfg.fieldTransform != nil || (!hasStackField && strings.TrimSpace(ent.Stack) != "")
+	if needCollect {
+		merged := make(map[string]any, len(e.fields)+len(fields)+1)
+		for k, v := range e.fields {
+			merged[k] = v
+		}
+		collector := &specEncoder{cfg: e.cfg, fields: merged, prefix: e.prefix}
+		for i := range fields {
+			fields[i].AddTo(collector)
+		}
+		if _, ok := collector.fields["stacktrace"]; !ok && strings.TrimSpace(ent.Stack) != "" {
+			collector.fields["stacktrace"] = ent.Stack
+		}
+		if e.cfg.fieldTransform != nil {
+			for key, value := range collector.fields {
+				transformed, keep := collector.cfg.fieldTransform(key, value)
+				if isProtectedField(key) {
+					if !keep || transformed == nil {
+						continue
+					}
+					collector.fields[key] = transformed
+					continue
+				}
+				if !keep {
+					delete(collector.fields, key)
+					continue
+				}
+				collector.fields[key] = transformed
+			}
+		}
+		values = collector.fields
 	}
-	for k, v := range e.fields {
-		collector.fields[k] = v
-	}
-	for i := range fields {
-		fields[i].AddTo(collector)
-	}
+	buf := specBufferPool.Get()
 	if e.cfg.isJSON {
-		raw, err := json.Marshal(collector.jsonPayload(ent))
-		if err != nil {
+		if err := writeJSONPayload(buf, e.cfg, ent, values); err != nil {
+			buf.Free()
 			return nil, err
 		}
-		buf := specBufferPool.Get()
-		buf.AppendString(string(raw))
-		buf.AppendByte('\n')
-		return buf, nil
+	} else {
+		buf.AppendString(consoleLine(e.cfg, ent, values))
 	}
-	line := collector.consoleLine(ent)
-	buf := specBufferPool.Get()
-	buf.AppendString(line)
 	buf.AppendByte('\n')
 	return buf, nil
 }
 
-// splitFields 将保留字段提升到顶层，其余字段放入 attributes。
-//
-// 保留字段一旦由调用方显式提供（即使值为空字符串）就原样保留在顶层，满足规范
-// 「链路标识存在时使用实际值，不存在时完全不出现该键」；service_name / environment /
-// event_name 为空值时在渲染阶段回退到配置或默认值。
-func (e *specEncoder) splitFields() (map[string]any, map[string]any) {
-	top := make(map[string]any)
-	attrs := make(map[string]any)
-	for k, v := range e.fields {
-		switch k {
-		case "service_name", "environment", "event_name",
-			"error_code", "error_kind", "error_message",
-			"trace_id", "request_id", "span_id":
-			top[k] = v
-		default:
-			attrs[k] = v
-		}
+func isProtectedField(key string) bool {
+	switch key {
+	case "service_name", "environment", "event_name",
+		"error_code", "error_kind", "error_message",
+		"trace_id", "request_id", "span_id", "sampled":
+		return true
+	default:
+		return false
 	}
-	return top, attrs
 }
 
-func (e *specEncoder) resolvedServiceName(top map[string]any) string {
-	if v, ok := top["service_name"]; ok {
+func isIDField(key string) bool {
+	switch key {
+	case "trace_id", "request_id", "span_id":
+		return true
+	default:
+		return false
+	}
+}
+
+func isEmptyIDField(key string, value any) bool {
+	if !isIDField(key) {
+		return false
+	}
+	if value == nil {
+		return true
+	}
+	s, ok := value.(string)
+	return ok && strings.TrimSpace(s) == ""
+}
+
+func isReservedField(key string) bool {
+	switch key {
+	case "service_name", "environment", "event_name",
+		"error_code", "error_kind", "error_message",
+		"trace_id", "request_id", "span_id", "sampled", "stacktrace":
+		return true
+	default:
+		return false
+	}
+}
+
+func resolvedServiceName(cfg specEncoderConfig, fields map[string]any) string {
+	if v, ok := fields["service_name"]; ok {
 		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 			return s
 		}
 	}
-	return e.cfg.serviceName
+	return cfg.serviceName
 }
 
-func (e *specEncoder) resolvedEventName(top map[string]any) string {
-	if v, ok := top["event_name"]; ok {
+func resolvedEventName(fields map[string]any) string {
+	if v, ok := fields["event_name"]; ok {
 		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 			return s
 		}
@@ -235,39 +283,256 @@ func (e *specEncoder) resolvedEventName(top map[string]any) string {
 	return defaultEventName
 }
 
-func (e *specEncoder) resolvedEnvironment(top map[string]any) string {
-	if v, ok := top["environment"]; ok {
+func resolvedEnvironment(cfg specEncoderConfig, fields map[string]any) string {
+	if v, ok := fields["environment"]; ok {
 		if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 			return s
 		}
 	}
-	if env := strings.TrimSpace(e.cfg.environment); env != "" {
+	if env := strings.TrimSpace(cfg.environment); env != "" {
 		return env
 	}
 	return "unknown"
 }
 
-func (e *specEncoder) jsonPayload(ent zapcore.Entry) map[string]any {
-	top, attrs := e.splitFields()
-	payload := map[string]any{
-		"timestamp":    ent.Time.UTC().Format("2006-01-02T15:04:05.000Z07:00"),
-		"level":        strings.ToLower(ent.Level.String()),
-		"service_name": e.resolvedServiceName(top),
-		"environment":  e.resolvedEnvironment(top),
-		"event_name":   e.resolvedEventName(top),
-		"message":      ent.Message,
-		"attributes":   attrs,
+func writeJSONPayload(buf *buffer.Buffer, cfg specEncoderConfig, ent zapcore.Entry, fields map[string]any) error {
+	buf.AppendByte('{')
+	first := true
+	writeKey := func(key string) {
+		if !first {
+			buf.AppendByte(',')
+		}
+		first = false
+		appendJSONString(buf, key)
+		buf.AppendByte(':')
 	}
-	for _, key := range []string{"error_code", "error_kind", "error_message", "trace_id", "request_id", "span_id"} {
-		if v, ok := top[key]; ok {
-			payload[key] = v
+	writeKey("attributes")
+	if err := writeJSONAttributes(buf, fields); err != nil {
+		return err
+	}
+	writeKey("environment")
+	appendJSONString(buf, resolvedEnvironment(cfg, fields))
+	for _, key := range []string{"error_code", "error_kind", "error_message"} {
+		if v, ok := fields[key]; ok {
+			writeKey(key)
+			if err := appendJSONValue(buf, v); err != nil {
+				return err
+			}
 		}
 	}
-	return payload
+	writeKey("event_name")
+	appendJSONString(buf, resolvedEventName(fields))
+	writeKey("level")
+	appendJSONString(buf, strings.ToLower(ent.Level.String()))
+	writeKey("message")
+	appendJSONString(buf, ent.Message)
+	if v, ok := fields["request_id"]; ok && !isEmptyIDField("request_id", v) {
+		writeKey("request_id")
+		if err := appendJSONValue(buf, v); err != nil {
+			return err
+		}
+	}
+	if v, ok := fields["sampled"]; ok {
+		writeKey("sampled")
+		if err := appendJSONValue(buf, v); err != nil {
+			return err
+		}
+	}
+	writeKey("service_name")
+	appendJSONString(buf, resolvedServiceName(cfg, fields))
+	if v, ok := fields["span_id"]; ok && !isEmptyIDField("span_id", v) {
+		writeKey("span_id")
+		if err := appendJSONValue(buf, v); err != nil {
+			return err
+		}
+	}
+	if v, ok := fields["stacktrace"]; ok {
+		writeKey("stacktrace")
+		if err := appendJSONValue(buf, v); err != nil {
+			return err
+		}
+	}
+	writeKey("timestamp")
+	appendJSONString(buf, ent.Time.UTC().Format("2006-01-02T15:04:05.000Z07:00"))
+	if v, ok := fields["trace_id"]; ok && !isEmptyIDField("trace_id", v) {
+		writeKey("trace_id")
+		if err := appendJSONValue(buf, v); err != nil {
+			return err
+		}
+	}
+	buf.AppendByte('}')
+	return nil
 }
 
-func (e *specEncoder) consoleLine(ent zapcore.Entry) string {
-	top, attrs := e.splitFields()
+func writeJSONAttributes(buf *buffer.Buffer, fields map[string]any) error {
+	buf.AppendByte('{')
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		if !isReservedField(k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	for i, k := range keys {
+		if i > 0 {
+			buf.AppendByte(',')
+		}
+		appendJSONString(buf, k)
+		buf.AppendByte(':')
+		if err := appendJSONValue(buf, fields[k]); err != nil {
+			return err
+		}
+	}
+	buf.AppendByte('}')
+	return nil
+}
+
+func appendJSONValue(buf *buffer.Buffer, value any) error {
+	switch v := value.(type) {
+	case nil:
+		buf.AppendString("null")
+	case string:
+		appendJSONString(buf, v)
+	case bool:
+		buf.AppendBool(v)
+	case int:
+		buf.AppendInt(int64(v))
+	case int8:
+		buf.AppendInt(int64(v))
+	case int16:
+		buf.AppendInt(int64(v))
+	case int32:
+		buf.AppendInt(int64(v))
+	case int64:
+		buf.AppendInt(v)
+	case uint:
+		buf.AppendUint(uint64(v))
+	case uint8:
+		buf.AppendUint(uint64(v))
+	case uint16:
+		buf.AppendUint(uint64(v))
+	case uint32:
+		buf.AppendUint(uint64(v))
+	case uint64:
+		buf.AppendUint(v)
+	case float32:
+		f := float64(v)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			buf.AppendString("null")
+			break
+		}
+		buf.AppendFloat(f, 32)
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			buf.AppendString("null")
+			break
+		}
+		buf.AppendFloat(v, 64)
+	case []any:
+		if v == nil {
+			buf.AppendString("null")
+			break
+		}
+		buf.AppendByte('[')
+		for i, item := range v {
+			if i > 0 {
+				buf.AppendByte(',')
+			}
+			if err := appendJSONValue(buf, item); err != nil {
+				return err
+			}
+		}
+		buf.AppendByte(']')
+	case map[string]any:
+		if v == nil {
+			buf.AppendString("null")
+			break
+		}
+		buf.AppendByte('{')
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for i, k := range keys {
+			if i > 0 {
+				buf.AppendByte(',')
+			}
+			appendJSONString(buf, k)
+			buf.AppendByte(':')
+			if err := appendJSONValue(buf, v[k]); err != nil {
+				return err
+			}
+		}
+		buf.AppendByte('}')
+	default:
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		buf.AppendBytes(raw)
+	}
+	return nil
+}
+
+func appendJSONString(buf *buffer.Buffer, s string) {
+	const hex = "0123456789abcdef"
+	buf.AppendByte('"')
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			buf.AppendString(`\ufffd`)
+			i++
+			continue
+		}
+		if r < 0x80 {
+			switch r {
+			case '\\':
+				buf.AppendString(`\\`)
+			case '"':
+				buf.AppendString(`\"`)
+			case '\n':
+				buf.AppendString(`\n`)
+			case '\r':
+				buf.AppendString(`\r`)
+			case '\t':
+				buf.AppendString(`\t`)
+			case '\b':
+				buf.AppendString(`\b`)
+			case '\f':
+				buf.AppendString(`\f`)
+			case '<':
+				buf.AppendString(`\u003c`)
+			case '>':
+				buf.AppendString(`\u003e`)
+			case '&':
+				buf.AppendString(`\u0026`)
+			default:
+				if r < 0x20 {
+					buf.AppendString(`\u00`)
+					buf.AppendByte(hex[byte(r)>>4])
+					buf.AppendByte(hex[byte(r)&0x0f])
+				} else {
+					buf.AppendByte(byte(r))
+				}
+			}
+			i += size
+			continue
+		}
+		switch r {
+		case '\u2028':
+			buf.AppendString(`\u2028`)
+		case '\u2029':
+			buf.AppendString(`\u2029`)
+		default:
+			buf.AppendString(s[i : i+size])
+		}
+		i += size
+	}
+	buf.AppendByte('"')
+}
+
+func consoleLine(cfg specEncoderConfig, ent zapcore.Entry, fields map[string]any) string {
 	var b strings.Builder
 	if !ent.Time.IsZero() {
 		b.WriteString(ent.Time.Format("2006-01-02 15:04:05.000"))
@@ -288,21 +553,23 @@ func (e *specEncoder) consoleLine(ent zapcore.Entry) string {
 		b.WriteByte('=')
 		b.WriteString(formatSpecValue(value))
 	}
-	writeKV("service_name", e.resolvedServiceName(top))
-	writeKV("environment", e.resolvedEnvironment(top))
-	writeKV("event_name", e.resolvedEventName(top))
-	for _, key := range []string{"error_code", "error_kind", "error_message", "trace_id", "request_id", "span_id"} {
-		if v, ok := top[key]; ok {
+	writeKV("service_name", resolvedServiceName(cfg, fields))
+	writeKV("environment", resolvedEnvironment(cfg, fields))
+	writeKV("event_name", resolvedEventName(fields))
+	for _, key := range []string{"error_code", "error_kind", "error_message", "trace_id", "request_id", "span_id", "sampled", "stacktrace"} {
+		if v, ok := fields[key]; ok && !isEmptyIDField(key, v) {
 			writeKV(key, v)
 		}
 	}
-	keys := make([]string, 0, len(attrs))
-	for k := range attrs {
-		keys = append(keys, k)
+	keys := make([]string, 0, len(fields))
+	for k := range fields {
+		if !isReservedField(k) {
+			keys = append(keys, k)
+		}
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		writeKV(k, attrs[k])
+		writeKV(k, fields[k])
 	}
 	return b.String()
 }
@@ -342,7 +609,8 @@ func formatSpecValue(value any) string {
 }
 
 type specArrayEncoder struct {
-	elems []any
+	elems            []any
+	durationAsMillis bool
 }
 
 func (a *specArrayEncoder) AppendBool(value bool) { a.elems = append(a.elems, value) }
@@ -390,6 +658,10 @@ func (a *specArrayEncoder) AppendUint8(value uint8) { a.elems = append(a.elems, 
 func (a *specArrayEncoder) AppendUintptr(value uintptr) { a.elems = append(a.elems, uint64(value)) }
 
 func (a *specArrayEncoder) AppendDuration(value time.Duration) {
+	if a.durationAsMillis {
+		a.elems = append(a.elems, value.Milliseconds())
+		return
+	}
 	a.elems = append(a.elems, value.String())
 }
 
@@ -398,7 +670,7 @@ func (a *specArrayEncoder) AppendTime(value time.Time) {
 }
 
 func (a *specArrayEncoder) AppendArray(marshaler zapcore.ArrayMarshaler) error {
-	child := &specArrayEncoder{}
+	child := &specArrayEncoder{durationAsMillis: a.durationAsMillis}
 	if err := marshaler.MarshalLogArray(child); err != nil {
 		return err
 	}

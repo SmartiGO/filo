@@ -1,8 +1,9 @@
 package flog
 
 import (
-	"errors"
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -53,47 +54,138 @@ var (
 
 // Logger 日志
 type Logger struct {
-	zapLogger *zap.Logger
-	isJson    bool
-	encoder   zapcore.Encoder
-	zapLevel  zapcore.Level
+	zapLogger     *zap.Logger
+	msgLogger     *zap.Logger
+	isJson        bool
+	encoder       zapcore.Encoder
+	atomicLevel   *zap.AtomicLevel
+	format        string
+	contextFields func(context.Context) []Field
+	boundFields   []Field
 }
 
 // WithSkip 返回一个新的 Logger 实例，该实例会跳过指定数量的调用栈帧
 func (l *Logger) WithSkip(skip int) *Logger {
 	newLogger := *l
 	newLogger.zapLogger = l.zapLogger.WithOptions(zap.AddCallerSkip(skip))
+	if l.msgLogger != nil {
+		newLogger.msgLogger = l.msgLogger.WithOptions(zap.AddCallerSkip(skip))
+	}
 	return &newLogger
 }
 
-// LoggerConfig 是 BuildLoggerWithConfig 的日志器配置。
+func (ll *Logger) withLegacyCallerSkip(skip int) *Logger {
+	if ll == nil {
+		return nil
+	}
+	clone := *ll
+	clone.zapLogger = ll.zapLogger.WithOptions(zap.AddCallerSkip(skip))
+	return &clone
+}
+
+func (ll *Logger) cloneWithFields(fields ...Field) *Logger {
+	if ll == nil {
+		return nil
+	}
+	clone := *ll
+	clone.zapLogger = ll.zapLogger.With(fields...)
+	if ll.msgLogger != nil {
+		clone.msgLogger = ll.msgLogger.With(fields...)
+	} else {
+		clone.msgLogger = clone.zapLogger
+	}
+	if len(fields) > 0 {
+		clone.boundFields = append(append([]Field(nil), ll.boundFields...), fields...)
+	}
+	return &clone
+}
+
+// Field 是结构化日志字段类型，与 zap.Field 兼容。
+type Field = zapcore.Field
+
+// FieldTransformer 在规范模式输出前改写、脱敏或丢弃字段（含保留字段）；keep=false 表示丢弃该字段。
+// 必须保留字段 service_name/environment/event_name/error_code/error_kind/error_message/
+// trace_id/request_id/span_id/sampled 不可丢弃或置 null（keep=false 或 nil 被忽略并保留原值）；
+// 仅 stacktrace 保留字段允许丢弃。如需脱敏请返回替换值并 keep=true。
+type FieldTransformer func(key string, value any) (newValue any, keep bool)
+
+// String 构造字符串字段。
+func String(k, v string) Field { return zap.String(k, v) }
+
+// Int 构造整数字段。
+func Int(k string, v int) Field { return zap.Int(k, v) }
+
+// Int64 构造 64 位整数字段。
+func Int64(k string, v int64) Field { return zap.Int64(k, v) }
+
+// Bool 构造布尔字段。
+func Bool(k string, v bool) Field { return zap.Bool(k, v) }
+
+// Err 构造错误字段（兼容 zap 语义，key 为 "error"，会落入 attributes.error）。
+func Err(err error) Field { return zap.Error(err) }
+
+// ErrorMessage 构造规范保留字段 error_message；err 为 nil 时返回跳过字段。
+// 注意：不会自动脱敏，err.Error() 可能包含路径/URL/Token，调用方须自行脱敏或配合 Spec=true + FieldTransform。
+func ErrorMessage(err error) Field {
+	if err == nil {
+		return zap.Skip()
+	}
+	return String("error_message", err.Error())
+}
+
+// Any 构造任意类型字段。
+func Any(k string, v any) Field { return zap.Any(k, v) }
+
+// Uint32 构造 32 位无符号整数字段。
+func Uint32(k string, v uint32) Field { return zap.Uint32(k, v) }
+
+// Duration 构造时长字段（规范模式下是否输出数值毫秒受 DurationAsMillis 控制）。
+func Duration(k string, v time.Duration) Field { return zap.Duration(k, v) }
+
+// Float64 构造 64 位浮点字段。
+func Float64(k string, v float64) Field { return zap.Float64(k, v) }
+
+// Sampled 构造规范保留字段 sampled（采样日志标记）。
+func Sampled(v bool) Field { return zap.Bool("sampled", v) }
+
+// LoggerConfig 是 BuildLoggerWithConfig / New 的日志器配置。
 //
 // Spec=true 时启用团队日志规范输出：JSON 使用 timestamp/message/level/service_name/event_name/attributes，
 // 终端使用 timestamp LEVEL [caller] message key=value；Spec=false 时保持旧 BuildLogger 行为。
 //
 // 注意：Spec 模式下位置参数（如 Info("x %s", v) 中的 v）只用于格式化 message，
-// 不会像旧 JSON 模式那样展开为 arg1/arg2 属性；结构化字段请使用 WithAttributes。
+// 不会像旧 JSON 模式那样展开为 arg1/arg2 属性；结构化字段请使用 WithAttributes 或 With。
 type LoggerConfig struct {
-	Level       string // 日志级别：error / warn / warning / info / debug（大小写不敏感）
-	Format      string // 输出格式：console（默认）/ json
-	ServiceName string // 规范字段 service_name；Spec 模式下为空时回退 unknown
-	Environment string // 规范字段 environment；为空时回退 unknown（规范输出恒存在）
-	Spec        bool   // 是否启用团队日志规范输出布局
+	Level            string                            // 日志级别：error / warn / warning / info / debug（大小写不敏感）
+	Format           string                            // 输出格式：console（默认）/ json
+	ServiceName      string                            // 规范字段 service_name；Spec 模式下为空时回退 unknown
+	Environment      string                            // 规范字段 environment；为空时回退 unknown（规范输出恒存在）
+	Spec             bool                              // 是否启用团队日志规范输出布局
+	FieldTransform   FieldTransformer                  // 规范模式字段变换 hook（仅 Spec=true 生效）
+	ContextFields    func(ctx context.Context) []Field // WithContext 使用的上下文字段提取 hook
+	DurationAsMillis bool                              // 规范模式下 time.Duration 字段输出数值毫秒（默认 false 保持时长字符串兼容）
+	StacktraceLevel  string                            // 开启堆栈的最低级别（error/warn/info/debug）；空值不附加堆栈
+	Output           io.Writer                         // 输出目标；nil 时默认 os.Stdout
 }
 
 // parseLogLevel 将级别词表归一为 zapcore.Level（大小写不敏感，warn/warning 兼容）。
 func parseLogLevel(level string) zapcore.Level {
+	parsed, _ := parseLogLevelStrict(level)
+	return parsed
+}
+
+func parseLogLevelStrict(level string) (zapcore.Level, error) {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "error":
-		return zapcore.ErrorLevel
+		return zapcore.ErrorLevel, nil
 	case "warn", "warning":
-		return zapcore.WarnLevel
+		return zapcore.WarnLevel, nil
 	case "debug":
-		return zapcore.DebugLevel
-	case "info":
-		return zapcore.InfoLevel
+		return zapcore.DebugLevel, nil
+	case "info", "":
+		return zapcore.InfoLevel, nil
 	default:
-		return zapcore.InfoLevel
+		return zapcore.InfoLevel, fmt.Errorf("flog: unknown log level %q", level)
 	}
 }
 
@@ -102,9 +194,12 @@ func BuildLogger(level string, logFormat string) {
 	BuildLoggerWithConfig(LoggerConfig{Level: level, Format: logFormat})
 }
 
-// BuildLoggerWithConfig 按配置构建全局 logger。
-func BuildLoggerWithConfig(cfg LoggerConfig) {
-	zapLevel := parseLogLevel(cfg.Level)
+// New 按配置构建独立的 Logger 实例，不写入全局 logger。
+func New(cfg LoggerConfig) (*Logger, error) {
+	zapLevel, err := parseLogLevelStrict(cfg.Level)
+	if err != nil {
+		return nil, err
+	}
 	useJSON := strings.EqualFold(strings.TrimSpace(cfg.Format), "json")
 
 	// 自定义时间输出格式
@@ -138,9 +233,11 @@ func BuildLoggerWithConfig(cfg LoggerConfig) {
 			serviceName = "unknown"
 		}
 		encoder = newSpecEncoder(specEncoderConfig{
-			isJSON:      useJSON,
-			serviceName: serviceName,
-			environment: strings.TrimSpace(cfg.Environment),
+			isJSON:           useJSON,
+			serviceName:      serviceName,
+			environment:      strings.TrimSpace(cfg.Environment),
+			fieldTransform:   cfg.FieldTransform,
+			durationAsMillis: cfg.DurationAsMillis,
 		})
 		if useJSON {
 			format = "spec-json"
@@ -182,10 +279,15 @@ func BuildLoggerWithConfig(cfg LoggerConfig) {
 	}
 
 	// 创建日志核心组件
+	atomicLevel := zap.NewAtomicLevelAt(zapLevel)
+	output := cfg.Output
+	if output == nil {
+		output = os.Stdout
+	}
 	core := zapcore.NewCore(
-		encoder,                        // 根据环境选择的日志编码器
-		zapcore.AddSync(os.Stdout),     // 输出到标准输出
-		zap.NewAtomicLevelAt(zapLevel), // 动态日志级别
+		encoder,                 // 根据环境选择的日志编码器
+		zapcore.AddSync(output), // 输出到配置的 Writer（默认标准输出）
+		atomicLevel,             // 动态日志级别
 	)
 
 	//日志文件写入 https://cloud.tencent.com/developer/article/1811437
@@ -205,36 +307,60 @@ func BuildLoggerWithConfig(cfg LoggerConfig) {
 	//syncWriter := zapcore.NewMultiWriteSyncer(opts...)
 
 	// 创建 zap Logger
-	zapLogger := zap.New(core, zap.AddCaller(), zap.AddCallerSkip(1)) //调整了统一跳过的栈深
-	//zapLogger := zap.New(core, zap.AddCaller())
+	zapOpts := []zap.Option{zap.AddCaller(), zap.AddCallerSkip(1)} // 调整了统一跳过的栈深
+	if level := strings.TrimSpace(cfg.StacktraceLevel); level != "" {
+		stackLevel, parseErr := parseLogLevelStrict(level)
+		if parseErr != nil {
+			return nil, fmt.Errorf("flog: invalid stacktrace level: %w", parseErr)
+		}
+		zapOpts = append(zapOpts, zap.AddStacktrace(stackLevel))
+	}
+	zapLogger := zap.New(core, zapOpts...)
 
 	// 保存到自定义 Logger
 	l := &Logger{
-		zapLogger: zapLogger,
-		isJson:    isJSON,
-		encoder:   encoder.Clone(),
-		zapLevel:  zapLevel,
+		zapLogger:     zapLogger,
+		msgLogger:     zapLogger,
+		isJson:        isJSON,
+		encoder:       encoder.Clone(),
+		atomicLevel:   &atomicLevel,
+		format:        format,
+		contextFields: cfg.ContextFields,
+	}
+	return l, nil
+}
+
+// BuildLoggerWithConfig 按配置构建全局 logger。
+func BuildLoggerWithConfig(cfg LoggerConfig) {
+	l, err := New(cfg)
+	if err != nil {
+		fallback := cfg
+		fallback.Level = "info"
+		fallback.StacktraceLevel = ""
+		l, _ = New(fallback)
+	}
+	if l == nil {
+		l, _ = New(LoggerConfig{Level: "info"})
 	}
 
-	// packageLogger = WithSkip(1)（包级函数额外跳过一层调用栈）；与 logger 一起原子发布，
-	// 否则读方可能拿到 WithSkip 尚未写完 zapLogger 字段的半构造实例。
-	current.Store(&loggerHolder{logger: l, packageLogger: l.WithSkip(1)})
+	// packageLogger 仅在旧式 Logger.Info 等方法上多跳过一层包级函数帧；
+	// msgLogger 保持归一后的 skip，供纯消息方法直接链式调用时定位真实调用方。
+	current.Store(&loggerHolder{logger: l, packageLogger: l.withLegacyCallerSkip(1)})
 
 	// 打印当前日志配置
-	l.Info("Logger initialized: level=%s, format=%s\n", zapLevel.String(), format)
+	l.Info("Logger initialized: level=%s, format=%s\n", l.currentLevel().String(), l.format)
 }
 
 // WithEvent 返回绑定 event_name 的日志器副本（规范模式下写入顶层 event_name）。
+//
+// Deprecated: 新代码优先使用 With(String("event_name", eventName)) 或结构化事件字段。
 func (ll *Logger) WithEvent(eventName string) *Logger {
-	if ll == nil {
-		return nil
-	}
-	clone := *ll
-	clone.zapLogger = ll.zapLogger.With(zap.String("event_name", strings.TrimSpace(eventName)))
-	return &clone
+	return ll.cloneWithFields(String("event_name", strings.TrimSpace(eventName)))
 }
 
 // WithAttributes 返回绑定一组扁平 attributes 的日志器副本，按 key 排序保证输出稳定。
+//
+// Deprecated: 新代码优先使用 With 与类型化 Field 构造器。
 func (ll *Logger) WithAttributes(attrs map[string]any) *Logger {
 	if ll == nil || len(attrs) == 0 {
 		return ll
@@ -244,23 +370,120 @@ func (ll *Logger) WithAttributes(attrs map[string]any) *Logger {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	fields := make([]zap.Field, 0, len(keys))
+	fields := make([]Field, 0, len(keys))
 	for _, k := range keys {
-		fields = append(fields, zap.Any(k, attrs[k]))
+		fields = append(fields, Any(k, attrs[k]))
 	}
-	clone := *ll
-	clone.zapLogger = ll.zapLogger.With(fields...)
-	return &clone
+	return ll.cloneWithFields(fields...)
 }
 
 // WithEvent 绑定 event_name 的包级便捷函数。
+//
+// Deprecated: 新代码优先使用 With(String("event_name", eventName))。
 func WithEvent(eventName string) *Logger {
-	return getWrapperLogger().WithEvent(eventName)
+	return Log().WithEvent(eventName)
 }
 
 // WithAttributes 绑定扁平 attributes 的包级便捷函数。
+//
+// Deprecated: 新代码优先使用 With 与类型化 Field 构造器。
 func WithAttributes(attrs map[string]any) *Logger {
-	return getWrapperLogger().WithAttributes(attrs)
+	return Log().WithAttributes(attrs)
+}
+
+// With 返回附加结构化字段的 Logger 副本。
+func (ll *Logger) With(fields ...Field) *Logger {
+	if ll == nil || len(fields) == 0 {
+		return ll
+	}
+	return ll.cloneWithFields(fields...)
+}
+
+// WithContext 通过 ContextFields hook 从 ctx 提取字段并附加到 Logger 副本。
+func (ll *Logger) WithContext(ctx context.Context) *Logger {
+	if ll == nil || ll.contextFields == nil || ctx == nil {
+		return ll
+	}
+	fields := ll.contextFields(ctx)
+	if len(fields) == 0 {
+		return ll
+	}
+	return ll.With(fields...)
+}
+
+// Enabled 报告指定级别是否启用。
+func (ll *Logger) Enabled(level zapcore.Level) bool {
+	if ll == nil || ll.zapLogger == nil || ll.zapLogger.Core() == nil {
+		return false
+	}
+	return ll.zapLogger.Core().Enabled(level)
+}
+
+// SetLevel 动态调整日志级别。
+func (ll *Logger) SetLevel(level zapcore.Level) {
+	if ll == nil || ll.atomicLevel == nil {
+		return
+	}
+	ll.atomicLevel.SetLevel(level)
+}
+
+// Named 返回带 component 字段的 Logger 副本（写入 attributes.component）。
+func (ll *Logger) Named(component string) *Logger {
+	component = strings.TrimSpace(component)
+	if ll == nil || component == "" {
+		return ll
+	}
+	return ll.With(String("component", component))
+}
+
+func (ll *Logger) emitLogger() *zap.Logger {
+	if ll == nil {
+		return nil
+	}
+	if ll.msgLogger != nil {
+		return ll.msgLogger
+	}
+	return ll.zapLogger
+}
+
+// InfoMsg 输出不带 printf 格式化的 INFO 日志。
+func (ll *Logger) InfoMsg(msg string, fields ...Field) {
+	if z := ll.emitLogger(); z != nil {
+		z.Info(msg, fields...)
+	}
+}
+
+// WarnMsg 输出不带 printf 格式化的 WARN 日志。
+func (ll *Logger) WarnMsg(msg string, fields ...Field) {
+	if z := ll.emitLogger(); z != nil {
+		z.Warn(msg, fields...)
+	}
+}
+
+// WarningMsg 是 WarnMsg 的别名。
+func (ll *Logger) WarningMsg(msg string, fields ...Field) {
+	ll.WarnMsg(msg, fields...)
+}
+
+// ErrorMsg 输出不带 printf 格式化的 ERROR 日志。
+func (ll *Logger) ErrorMsg(msg string, fields ...Field) {
+	if z := ll.emitLogger(); z != nil {
+		z.Error(msg, fields...)
+	}
+}
+
+// DebugMsg 输出不带 printf 格式化的 DEBUG 日志。
+func (ll *Logger) DebugMsg(msg string, fields ...Field) {
+	if z := ll.emitLogger(); z != nil {
+		z.Debug(msg, fields...)
+	}
+}
+
+// Log 输出指定级别的纯消息日志与结构化字段。
+func (ll *Logger) Log(level zapcore.Level, msg string, fields ...Field) {
+	if z := ll.emitLogger(); z != nil {
+		z.Log(level, msg, fields...)
+	}
 }
 
 // Log 返回日志对象
@@ -277,32 +500,51 @@ func Log() *Logger {
 	return current.Load().logger
 }
 
+func (ll *Logger) currentLevel() zapcore.Level {
+	if ll != nil && ll.atomicLevel != nil {
+		return ll.atomicLevel.Level()
+	}
+	return zapcore.InfoLevel
+}
+
+// IsDebug 报告当前配置级别是否精确等于 Debug；保持旧行为兼容。
+//
+// Deprecated: 判断级别是否启用请使用 Enabled(zapcore.DebugLevel)。
 func (ll *Logger) IsDebug() bool {
-	return ll.zapLevel == zapcore.DebugLevel
+	return ll.currentLevel() == zapcore.DebugLevel
 }
 
 func IsDebug() bool {
 	return Log().IsDebug()
 }
 
+// IsInfo 报告当前配置级别是否精确等于 Info；保持旧行为兼容。
+//
+// Deprecated: 判断级别是否启用请使用 Enabled(zapcore.InfoLevel)。
 func (ll *Logger) IsInfo() bool {
-	return ll.zapLevel == zapcore.InfoLevel
+	return ll.currentLevel() == zapcore.InfoLevel
 }
 
 func IsInfo() bool {
 	return Log().IsInfo()
 }
 
+// IsWarn 报告当前配置级别是否精确等于 Warn；保持旧行为兼容。
+//
+// Deprecated: 判断级别是否启用请使用 Enabled(zapcore.WarnLevel)。
 func (ll *Logger) IsWarn() bool {
-	return ll.zapLevel == zapcore.WarnLevel
+	return ll.currentLevel() == zapcore.WarnLevel
 }
 
 func IsWarn() bool {
 	return Log().IsWarn()
 }
 
+// IsError 报告当前配置级别是否精确等于 Error；保持旧行为兼容。
+//
+// Deprecated: 判断级别是否启用请使用 Enabled(zapcore.ErrorLevel)。
 func (ll *Logger) IsError() bool {
-	return ll.zapLevel == zapcore.ErrorLevel
+	return ll.currentLevel() == zapcore.ErrorLevel
 }
 
 func IsError() bool {
@@ -373,11 +615,6 @@ func Debug(msg string) {
 // Panic 恐慌日志 - 简化调用方式（不带格式化）
 func Panic(msg string) {
 	getWrapperLogger().Panic("%s", msg)
-}
-
-// withCallerSkip 返回调整了调用栈深度的日志器
-func (ll *Logger) withCallerSkip(skip int) *zap.Logger {
-	return ll.zapLogger.WithOptions(zap.AddCallerSkip(skip))
 }
 
 // Info 信息日志
@@ -485,16 +722,38 @@ func (ll *Logger) Panic(format string, v ...interface{}) {
 	}
 }
 
-// GetJson 获取待打印的json数据
+// GetJson 获取待打印的 json 数据（含 With/WithEvent/WithAttributes 绑定字段）。
+// 仅用于诊断/测试：内部使用零值 Entry，timestamp 为零值、level 为 info、message 为空；
+// 不要直接作为生产日志输出，生产请使用 InfoMsg/ErrorMsg 等方法。
 func (ll *Logger) GetJson(v ...interface{}) (string, error) {
-	fields := ll.fieldsFromArgs(v)
+	explicit := ll.fieldsFromArgs(v)
 	// 检查是否是结构化字段
 	if len(v) == 1 {
-		// 如果是 []zap.Field 类型，直接展开
-		if fs, ok := v[0].([]zap.Field); ok {
-			fields = fs
+		switch fs := v[0].(type) {
+		case []zap.Field:
+			explicit = fs
+		case zap.Field:
+			explicit = []zap.Field{fs}
 		}
 	}
+	if len(v) > 1 {
+		typed := make([]zap.Field, 0, len(v))
+		allFields := true
+		for _, arg := range v {
+			field, ok := arg.(zap.Field)
+			if !ok {
+				allFields = false
+				break
+			}
+			typed = append(typed, field)
+		}
+		if allFields {
+			explicit = typed
+		}
+	}
+	fields := make([]zap.Field, 0, len(ll.boundFields)+len(explicit))
+	fields = append(fields, ll.boundFields...)
+	fields = append(fields, explicit...)
 
 	// 创建一个缓冲区，用于存储编码结果
 	//buf := &bytes.Buffer{}
@@ -502,7 +761,7 @@ func (ll *Logger) GetJson(v ...interface{}) (string, error) {
 
 	// 使用 encoder 编码字段
 	if err != nil {
-		return "", errors.New(fmt.Sprintf("Error encoding JSON: %v", err))
+		return "", fmt.Errorf("Error encoding JSON: %w", err)
 	}
 
 	return buf.String(), nil
