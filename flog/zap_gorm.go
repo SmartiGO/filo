@@ -32,6 +32,8 @@ type GormZapLogger struct {
 	dbSystem                            string
 	errorCode                           string
 	errorKind                           string
+	suppressErrorLog                    bool
+	traceOnly                           bool
 }
 
 // GormLoggerConfig 是 GormZapLogger 的创建配置。
@@ -45,6 +47,14 @@ type GormLoggerConfig struct {
 	DBSystem   string
 	ErrorCode  string
 	ErrorKind  string
+	// SlowThreshold 是慢查询阈值；<=0 时使用默认 200ms。
+	SlowThreshold time.Duration
+	// LogLevel 显式指定 GORM 日志级别；非 0 时优先于 Silent，0 表示沿用旧行为。
+	LogLevel glogger.LogLevel
+	// SuppressErrorLog 为 true 时 Trace 不记录查询错误（由上层业务边界统一记录）。
+	SuppressErrorLog bool
+	// TraceOnly 为 true 时静默 Info/Warn/Error 方法，仅由 Trace 输出结构化查询日志。
+	TraceOnly bool
 }
 
 // Config logger config
@@ -86,6 +96,14 @@ func NewGormZapLoggerWithConfig(logger *Logger, cfg GormLoggerConfig) *GormZapLo
 	if cfg.Silent {
 		level = glogger.Silent
 	}
+	if cfg.LogLevel != 0 {
+		level = cfg.LogLevel
+		logLevelSet = true
+	}
+	slowThreshold := cfg.SlowThreshold
+	if slowThreshold <= 0 {
+		slowThreshold = 200 * time.Millisecond
+	}
 
 	dbSystem := strings.TrimSpace(cfg.DBSystem)
 	if cfg.Structured && dbSystem == "" {
@@ -102,11 +120,13 @@ func NewGormZapLoggerWithConfig(logger *Logger, cfg GormLoggerConfig) *GormZapLo
 		logLevel:                  level,
 		logLevelSet:               logLevelSet,
 		ignoreRecordNotFoundError: false,
-		slowThreshold:             200 * time.Millisecond,
+		slowThreshold:             slowThreshold,
 		structured:                cfg.Structured,
 		dbSystem:                  dbSystem,
 		errorCode:                 strings.TrimSpace(cfg.ErrorCode),
 		errorKind:                 strings.TrimSpace(cfg.ErrorKind),
+		suppressErrorLog:          cfg.SuppressErrorLog,
+		traceOnly:                 cfg.TraceOnly,
 	}
 }
 
@@ -141,6 +161,9 @@ func (z *GormZapLogger) effectiveLogLevel() glogger.LogLevel {
 
 // Info 打印 Info 日志
 func (z *GormZapLogger) Info(ctx context.Context, msg string, data ...interface{}) {
+	if z.traceOnly {
+		return
+	}
 	level := z.effectiveLogLevel()
 	if level < glogger.Info {
 		return
@@ -155,6 +178,9 @@ func (z *GormZapLogger) Info(ctx context.Context, msg string, data ...interface{
 
 // Warn 打印 Warn 日志
 func (z *GormZapLogger) Warn(ctx context.Context, msg string, data ...interface{}) {
+	if z.traceOnly {
+		return
+	}
 	level := z.effectiveLogLevel()
 	if level < glogger.Warn {
 		return
@@ -169,6 +195,9 @@ func (z *GormZapLogger) Warn(ctx context.Context, msg string, data ...interface{
 
 // Error 打印 Error 日志
 func (z *GormZapLogger) Error(ctx context.Context, msg string, data ...interface{}) {
+	if z.traceOnly {
+		return
+	}
 	level := z.effectiveLogLevel()
 	if level < glogger.Error {
 		return
@@ -189,7 +218,7 @@ func (z *GormZapLogger) Trace(ctx context.Context, begin time.Time, fc func() (s
 
 	elapsed := time.Since(begin)
 	switch {
-	case err != nil && level >= glogger.Error && (!errors.Is(err, ErrRecordNotFound) || !z.ignoreRecordNotFoundError):
+	case err != nil && !z.suppressErrorLog && level >= glogger.Error && (!errors.Is(err, ErrRecordNotFound) || !z.ignoreRecordNotFoundError):
 		sql, rows := fc()
 		if z.structured {
 			z.structuredTrace(ctx, zapcore.ErrorLevel, "database query failed", sql, rows, elapsed, err)

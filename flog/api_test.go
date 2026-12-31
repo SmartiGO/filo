@@ -663,6 +663,105 @@ func TestGormStructuredSemantics(t *testing.T) {
 	}
 }
 
+func TestGormStructuredSlowQueryConfig(t *testing.T) {
+	var buf bytes.Buffer
+	l, err := New(LoggerConfig{
+		Level:       "info",
+		Format:      "json",
+		ServiceName: "svc",
+		Environment: "test",
+		Spec:        true,
+		Output:      &buf,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	slowLogger := l.With(
+		String("event_name", "app.database.slowquery.completed"),
+		String("stage", "slow_query"),
+		String("outcome", "degraded"),
+	)
+	g := NewGormZapLoggerWithConfig(slowLogger, GormLoggerConfig{
+		Structured:       true,
+		DBSystem:         "sqlite",
+		SlowThreshold:    time.Second,
+		LogLevel:         glogger.Warn,
+		SuppressErrorLog: true,
+		TraceOnly:        true,
+	})
+	g.Trace(context.Background(), time.Now(), func() (string, int64) { return "SELECT 1", 0 }, errors.New("boom"))
+	g.Trace(context.Background(), time.Now().Add(-500*time.Millisecond), func() (string, int64) { return "SELECT 1", 1 }, nil)
+	g.Info(context.Background(), "generic info")
+	g.Warn(context.Background(), "generic warn")
+	g.Error(context.Background(), "generic error")
+	if buf.Len() != 0 {
+		t.Fatalf("错误/未超阈值/通用方法不应输出日志: %q", buf.String())
+	}
+
+	g.Trace(context.Background(), time.Now().Add(-2*time.Second),
+		func() (string, int64) { return "SELECT * FROM users WHERE id = 1", -1 }, nil)
+	payload := parseOnlyJSONLine(t, buf.String())
+	if payload["level"] != "warn" || payload["message"] != "database slow query" ||
+		payload["event_name"] != "app.database.slowquery.completed" {
+		t.Fatalf("慢查询 payload 异常: %+v", payload)
+	}
+	attrs, ok := payload["attributes"].(map[string]any)
+	if !ok {
+		t.Fatalf("attributes 类型异常: %T", payload["attributes"])
+	}
+	if attrs["db.system"] != "sqlite" || attrs["db.operation"] != "select" ||
+		attrs["stage"] != "slow_query" || attrs["outcome"] != "degraded" {
+		t.Fatalf("慢查询字段异常: %+v", attrs)
+	}
+	if _, exists := attrs["db.rows_affected"]; exists {
+		t.Fatalf("rows=-1 时不应输出 db.rows_affected: %+v", attrs)
+	}
+	if strings.Contains(buf.String(), "SELECT * FROM users") {
+		t.Fatal("结构化模式不应输出原始 SQL")
+	}
+}
+
+func TestStringLevelAPIs(t *testing.T) {
+	l, err := New(LoggerConfig{
+		Level:       "info",
+		Format:      "json",
+		ServiceName: "svc",
+		Environment: "test",
+		Spec:        true,
+		Output:      io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if l.EnabledString("debug") {
+		t.Fatal("初始 info 不应启用 debug")
+	}
+	if !l.EnabledString("INFO") {
+		t.Fatal("初始 info 应启用 info")
+	}
+	if err := l.SetLevelString("DEBUG"); err != nil {
+		t.Fatalf("SetLevelString(DEBUG) error = %v", err)
+	}
+	if !l.EnabledString("debug") {
+		t.Fatal("SetLevelString(DEBUG) 后应启用 debug")
+	}
+	if err := l.SetLevelString("warn"); err != nil {
+		t.Fatalf("SetLevelString(warn) error = %v", err)
+	}
+	if l.EnabledString("info") || !l.EnabledString("warning") {
+		t.Fatal("SetLevelString(warn) 后应仅启用 warn 及以上级别")
+	}
+	if err := l.SetLevelString("bogus"); err == nil {
+		t.Fatal("SetLevelString(bogus) 应返回错误")
+	}
+	if l.EnabledString("bogus") {
+		t.Fatal("EnabledString(bogus) 应返回 false")
+	}
+	if l.EnabledString("debug") {
+		t.Fatal("非法级别不应修改当前级别")
+	}
+}
+
 func TestGormStructuredOmitsUnknownRows(t *testing.T) {
 	var buf bytes.Buffer
 	l, err := New(LoggerConfig{Level: "info", Format: "json", ServiceName: "svc", Environment: "test", Spec: true, Output: &buf})

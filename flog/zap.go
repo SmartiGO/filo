@@ -419,12 +419,33 @@ func (ll *Logger) Enabled(level zapcore.Level) bool {
 	return ll.zapLogger.Core().Enabled(level)
 }
 
+// EnabledString 按级别名称报告是否启用（大小写不敏感，未知级别返回 false）。
+// 供不直接依赖 zapcore 的上层门面使用。
+func (ll *Logger) EnabledString(level string) bool {
+	parsed, err := parseLogLevelStrict(level)
+	if err != nil {
+		return false
+	}
+	return ll.Enabled(parsed)
+}
+
 // SetLevel 动态调整日志级别。
 func (ll *Logger) SetLevel(level zapcore.Level) {
 	if ll == nil || ll.atomicLevel == nil {
 		return
 	}
 	ll.atomicLevel.SetLevel(level)
+}
+
+// SetLevelString 按级别名称动态调整日志级别（大小写不敏感，支持 debug/info/warn/warning/error）。
+// 供不直接依赖 zapcore 的上层门面使用；未知级别返回错误且不修改当前级别。
+func (ll *Logger) SetLevelString(level string) error {
+	parsed, err := parseLogLevelStrict(level)
+	if err != nil {
+		return err
+	}
+	ll.SetLevel(parsed)
+	return nil
 }
 
 // Named 返回带 component 字段的 Logger 副本（写入 attributes.component）。
